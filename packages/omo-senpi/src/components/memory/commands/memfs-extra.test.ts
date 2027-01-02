@@ -22,7 +22,11 @@ afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => removeTree(dir, { maxRetries: 10, retryDelay: 200 })))
 })
 
-const SEEDS = [{ relativePath: "system/persona.md", content: "---\ndescription: Persona\n---\nseeded persona\n" }]
+const LOG = '{"op":"future"}\n'
+const SEEDS = [
+  { relativePath: "agreements.ops", content: LOG },
+  { relativePath: "system/persona.md", content: "---\ndescription: Persona\n---\nseeded persona\n" },
+]
 
 interface Harness {
   readonly root: string
@@ -73,6 +77,19 @@ describe("/memfs backup", () => {
     expect(text).toContain(backups[0] ?? "")
     const copied = await readFile(join(identityRoot, backups[0] ?? "", "system", "persona.md"), "utf8")
     expect(copied).toContain("seeded persona")
+    expect(await readFile(join(identityRoot, backups[0] ?? "", "agreements.ops"), "utf8")).toBe(LOG)
+  })
+
+  test("#given recall note text cached in the git dir #when backup runs #then the copy leaves that cache out and keeps the repository", async () => {
+    const { identityRoot, repoDir, pi, ctx } = await harness()
+    await mkdir(join(repoDir, ".git", "omo-recall-text"))
+    await writeFile(join(repoDir, ".git", "omo-recall-text", "a.seg"), "cache")
+
+    await invoke(pi, "memfs", "backup", ctx)
+
+    const copied = await readdir(join(identityRoot, (await backupNames(identityRoot))[0] ?? "", ".git"))
+    expect(copied).toContain("HEAD")
+    expect(copied).not.toContain("omo-recall-text")
   })
 
   test("#given a backup already exists for the same clock #when backup runs again #then the existing backup is not clobbered", async () => {
@@ -97,6 +114,21 @@ describe("/memfs backup", () => {
 })
 
 describe("/memfs restore", () => {
+  test.each(["agreements.ops", "system/agreements.md"])("preserves newer decisions in %s", async (path) => {
+    // given
+    const { identityRoot, repoDir, pi, ctx } = await harness()
+    await invoke(pi, "memfs", "backup", ctx)
+    const [name = ""] = await backupNames(identityRoot)
+    const current = path === "agreements.ops" ? LOG + "{}\n" : "- [global] Check <!-- id: abcdef0123; log: s -->\n"
+    await writeFile(join(repoDir, path), current)
+    // when
+    await invoke(pi, "memfs", "restore " + name, ctx)
+    // then
+    expect(ctx.ui.notifications.at(-1)?.level).toBe("error")
+    expect(await readFile(join(repoDir, path), "utf8")).toBe(current)
+    expect(await backupNames(identityRoot)).toEqual([name])
+  })
+
   test("#given a named backup #when restore runs #then repo content is replaced and a safety backup is kept", async () => {
     // given
     const { identityRoot, repoDir, pi, ctx } = await harness()
@@ -176,6 +208,19 @@ describe("/memfs restore", () => {
 })
 
 describe("/memfs diff", () => {
+  test("keeps a changed log out of status and diff", async () => {
+    // given
+    const { repoDir, pi, ctx } = await harness()
+    await writeFile(join(repoDir, "agreements.ops"), LOG + "opaque payload\n")
+    // when
+    const status = await invoke(pi, "memfs", "status", ctx)
+    const diff = await invoke(pi, "memfs", "diff", ctx)
+    // then
+    expect(status).not.toContain("agreements.ops")
+    expect(diff).not.toContain("agreements.ops")
+    expect(diff).not.toContain("opaque payload")
+  })
+
   test("#given a clean tree #when diff runs #then no changes are reported at info level", async () => {
     // given
     const { pi, ctx } = await harness()
@@ -206,8 +251,8 @@ describe("/memfs diff", () => {
 describe("/memfs tokens", () => {
   test("#given system files #when tokens runs #then a bytes/4 estimate and per-file rows render", async () => {
     // given
-    const { repoDir, pi, ctx } = await harness()
-    const persona = await readFile(join(repoDir, "system", "persona.md"), "utf8")
+    const { pi, ctx } = await harness()
+    const persona = "<self>\n<projection>$MEMORY_DIR/system/persona.md</projection>\nseeded persona\n</self>"
     const expected = Math.ceil(Buffer.byteLength(persona, "utf8") / 4)
 
     // when

@@ -87,7 +87,7 @@ describe("createMemoryComponent", () => {
     expect(fallbackResolved).toEqual(memorySettings())
   })
 
-  test("#given disabled config or a global/component disable flag #when registered #then the host registration surface is byte-identical", () => {
+  test("#given disabled config or a global/component disable flag #when registered #then only the memory switch keeps the session start handler", () => {
     for (const scenario of [
       { memory: memorySettings({ enabled: false }), flags: {} },
       { memory: memorySettings(), flags: { "omo-senpi-disabled": true } },
@@ -98,8 +98,13 @@ describe("createMemoryComponent", () => {
 
       createMemoryComponent({ loadConfig: () => loadedMemoryConfig(scenario.memory) }).register(pi, ctx)
 
-      expect({ handlers: pi.handlers, tools: pi.tools, commands: pi.commands, renderers: pi.entryRenderers }).toEqual({
-        handlers: [],
+      expect({
+        handlers: pi.handlers.map((h) => h.event),
+        tools: pi.tools,
+        commands: pi.commands,
+        renderers: pi.entryRenderers,
+      }).toEqual({
+        handlers: scenario.flags["omo-senpi-disabled"] ? [] : ["session_start", "session_tree", "before_agent_start"],
         tools: [],
         commands: [],
         renderers: [],
@@ -173,6 +178,7 @@ describe("createMemoryComponent", () => {
       "senpi-memory.reflection-parked",
       SOUL_UPDATED_ENTRY_TYPE,
       AGREEMENT_FLAGGED_ENTRY_TYPE,
+      "omo-memory:dream-budget",
       RECALL_CUSTOM_TYPE,
       NUDGED_ENTRY_TYPE,
       GATE_ENTRY_TYPE,
@@ -220,7 +226,7 @@ describe("createMemoryComponent", () => {
     })
     const beforeAgentStartHandlers = pi.handlers.filter((registration) => registration.event === "before_agent_start")
 
-    expect(beforeAgentStartHandlers).toHaveLength(4)
+    expect(beforeAgentStartHandlers).toHaveLength(5)
     expect(beforeAgentStartHandlers.every((registration) => registration.options?.previewSafe === true)).toBe(true)
     await pi.dispatch("before_agent_start", { type: "before_agent_start", preview: true }, resumed)
     expect(pi.entries).toEqual([])
@@ -422,6 +428,34 @@ describe("createMemoryComponent", () => {
       ])
       await pi.dispatch("session_shutdown", {}, sessionContext())
     }
+  })
+
+  test("#given two sessions in one host #when one shuts down #then a config reload still warns the session that stays", async () => {
+    const { cwd, memoryHome } = fixture()
+    const pi = new MemoryFakeExtensionAPI()
+    pi.events = eventBus()
+    const firstNotifications: Array<{ message: string; level: string }> = []
+    const secondNotifications: Array<{ message: string; level: string }> = []
+    let enabled = true
+    createMemoryComponent({
+      env: { OMO_MEMORY_HOME: memoryHome },
+      loadConfig: () => loadedMemoryConfig(memorySettings({ enabled })),
+      resolveCwd: () => cwd,
+    }).register(pi, componentContext())
+    const first = sessionContext({ sessionId: "session-first", notifications: firstNotifications })
+    const second = sessionContext({ sessionId: "session-second", notifications: secondNotifications })
+    await pi.dispatch("session_start", {}, first)
+    await pi.dispatch("session_start", {}, second)
+    await pi.dispatch("session_shutdown", {}, first)
+
+    enabled = false
+    pi.events.emit("config-watch:reloaded", { registrationId: "omo", paths: ["omo.jsonc"] })
+
+    expect(firstNotifications).toEqual([])
+    expect(secondNotifications).toEqual([
+      { message: "restart required to apply memory config change", level: "warning" },
+    ])
+    await pi.dispatch("session_shutdown", {}, second)
   })
 
   test("#given per-instance module state #when session_shutdown fires #then the identity context and supervisor reference are released", async () => {

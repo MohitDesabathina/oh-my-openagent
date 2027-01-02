@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { answerCompiledFastPath, runCompiledLauncher } from "../compile-entry"
 import { compiledUpdate, releaseAssetName } from "../compiled-update"
+import { FAKE_ENGINE_MODULE } from "./fake-engine.fixture"
 
 // Slice C1c (#14960) pins: the text, stream and exit code of `omo setup`, `omo update` and
 // `omo --version` / `-v` in both editions, written against the code before the install calls move
@@ -85,7 +86,7 @@ function updateFixture(): UpdateFixture {
       exports: { ".": "./dist/index.js", "./runtime-manifest.json": "./dist/bundle/runtime-manifest.json" },
     }),
   )
-  writeFile(join(senpiRoot, "dist", "index.js"), "export const fixture = true\n")
+  writeFile(join(senpiRoot, "dist", "index.js"), FAKE_ENGINE_MODULE)
   writeFile(join(senpiRoot, "dist", "bundle", "runtime-manifest.json"), "{}\n")
   writeFile(join(senpiRoot, "dist", "bundle", "cli.js"), "export {}\n")
   writeFile(join(senpiRoot, "dist", "core", "brand.js"), "export {}\n")
@@ -580,6 +581,8 @@ async function compiled(
     provisioned: PROVISIONED,
     platform: "linux",
     arch: "x64",
+    channel: "beta",
+    fetchStableVersion: async () => "9.9.9",
     fetchReleases: async () => {
       calls.push("fetch-releases")
       return (fakes.releases ?? (async () => [{ tag_name: "v9.9.10", assets: [{ name: ASSET }] }]))()
@@ -849,7 +852,7 @@ describe("C1c pins: omo update, compiled edition", () => {
     `)
   })
 
-  test("#given no newer release #then it reports the newest stable and installs nothing", async () => {
+  test("#given no newer release #then it reports the newest beta and installs nothing", async () => {
     expect(await compiled(["update"], { releases: async () => [{ tag_name: "v9.9.9", assets: [{ name: ASSET }] }] }))
       .toMatchInlineSnapshot(`
         {
@@ -858,7 +861,7 @@ describe("C1c pins: omo update, compiled edition", () => {
           ],
           "result": {
             "exitCode": 0,
-            "output": "omo 9.9.9 is the newest stable release",
+            "output": "omo 9.9.9 is the newest beta release",
           },
         }
       `)

@@ -4,6 +4,7 @@
 
 import { isAbsolute } from "node:path"
 
+import { type CredentialStore, tidyWindowsSignIn } from "@oh-my-opencode/account-core"
 import { isOmoDeviceServiceEnabled, type OmoDeviceServiceConfigView } from "@oh-my-opencode/omo-config-core"
 
 import type { ComponentLogger } from "../../extension/types"
@@ -11,6 +12,8 @@ import { loadSenpiOmoConfig } from "../config-resolution"
 import { type RegistrantStartOptions, startRegistrantAtStart } from "./registrant-start"
 import { skipsDeviceService } from "./start-eligibility"
 import { type BootstrapReport, runBootstrapWorker } from "./runner"
+import type { TermsDialog, TermsTiming } from "./terms-dialog"
+import { showTermsNotice } from "./terms-notice"
 
 export interface ProcessLatch {
   claimed: boolean
@@ -22,6 +25,9 @@ export interface DeviceServiceRuntimeOptions extends RegistrantStartOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly loadConfig?: (options: { readonly cwd: string }) => { readonly config: OmoDeviceServiceConfigView }
   readonly run?: (omoBin: string) => Promise<BootstrapReport | undefined>
+  readonly tidySignIn?: (api: string) => Promise<void>
+  readonly credentialStore?: CredentialStore
+  readonly termsTiming?: TermsTiming & { readonly requestTimeoutMs?: number }
 }
 
 type Notify = (message: string, type?: "info" | "warning" | "error") => void
@@ -89,6 +95,20 @@ export async function bootstrapAtStart(
   else if ("notice" in report && !QUIET_STOPS.has(report.state)) notify(report.notice, "warning")
 }
 
+const DEFAULT_SERVICE_API = "https://api.omo.dev"
+
+/** Runs on every start, whatever the device service's settings are: it concerns the stored sign-in, not the service. */
+async function tidySignInAtStart(logger: ComponentLogger, options: DeviceServiceRuntimeOptions): Promise<void> {
+  try {
+    const env = options.env ?? process.env
+    await (options.tidySignIn ?? tidyWindowsSignIn)(env.OMO_SERVICE_API_URL ?? DEFAULT_SERVICE_API)
+  } catch (error) {
+    logger.warn("the stored sign-in could not be tidied up", {
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
 /**
  * One qualifying session start: the TUI bootstrap (install, adopt, first register) for a tui session, and the
  * engine's long-lived agent dir registrant for a tui or rpc engine (#12379). The registrant starts first and never
@@ -98,11 +118,25 @@ export async function startAtSession(
   eventCtx: unknown,
   logger: ComponentLogger,
   options: DeviceServiceRuntimeOptions = {},
+  terms?: TermsDialog,
 ): Promise<void> {
+  void tidySignInAtStart(logger, options)
   startRegistrantAtStart(eventCtx, logger, {
     ...options,
     env: options.env ?? process.env,
     loadConfig: options.loadConfig ?? loadSenpiOmoConfig,
   })
-  if (isRecord(eventCtx) && eventCtx.mode === "tui") await bootstrapAtStart(eventCtx, logger, options)
+  if (!isRecord(eventCtx) || eventCtx.mode !== "tui") return
+  const env = options.env ?? process.env
+  await Promise.all([
+    bootstrapAtStart(eventCtx, logger, options),
+    terms &&
+      showTermsNotice(terms, {
+        origin: env.OMO_SERVICE_API_URL ?? DEFAULT_SERVICE_API,
+        env,
+        cwd: typeof eventCtx.cwd === "string" ? eventCtx.cwd : process.cwd(),
+        store: options.credentialStore,
+        timing: options.termsTiming,
+      }),
+  ])
 }

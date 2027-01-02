@@ -21,7 +21,7 @@ The former `omo` bin was removed from these packages in this major release. The 
 
 | Bin | Package | Channel | What it is |
 | --- | --- | --- | --- |
-| `omo` | `omo-ai` | bun (recommended): `bun add -g --trust omo-ai`; npm fallback: `npm i -g omo-ai` | Launches the pinned senpi release with the full OMO extension loaded. Prerelease builds live on `omo-ai@beta`; see the [omo-ai publishing runbook](./omo-ai-publishing.md). |
+| `omo` | standalone binary | `curl -fsSL https://get.omo.dev/install.sh \| bash`; Windows: `irm https://get.omo.dev/install.ps1 \| iex` | Launches the pinned senpi release with the full OMO extension loaded. The npm package `omo-ai` is still at 5.1.164. See the [omo-ai publishing runbook](./omo-ai-publishing.md). |
 
 The `omo-agent-toolkit` npm bin stays with the wrapper packages above; `omo-ai` never declares it.
 
@@ -106,6 +106,8 @@ diagnostics go to stderr.
 | 10 | Signed out by an explicit `omo logout` on this machine |
 | 11 | The unlocked store refused to delete the sign-in: `{"keychain":"delete-refused","osStatus":<code>}` (`osStatus` when the store reported one); remove the `omo-cli` item by hand (Keychain Access on macOS) |
 | 12 | The account has not accepted the current Terms: `{"terms":"not_accepted"}`. The sign-in is kept; accept the Terms on your OmO account page, then retry |
+
+When you start `omo` in a terminal, it may ask you to review updated Terms. It shows the summary the service sends and links to the Terms of Service and the Privacy Policy. Pause, press Down or Tab, then Enter to **Accept** for the account shown on all its devices. Every other key keeps **Later**, and `omo` asks again at the next start.
 
 `omo account show` prints one JSON object and does not refresh the sign-in. A signed-in object includes `refreshState`:
 

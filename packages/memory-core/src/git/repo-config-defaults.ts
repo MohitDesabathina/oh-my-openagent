@@ -1,3 +1,4 @@
+import { publicationPending } from "./git-dir"
 // Local config every memory repository carries. Line endings are pinned because a memory note is
 // stored and checked out byte for byte: Git for Windows defaults to core.autocrlf=true, which turned
 // LF into CRLF on checkout and CRLF into LF on commit (#11109).
@@ -22,7 +23,7 @@ export async function ensureRepoConfigDefaults(
   run: RepoGitRunner,
   authorName: string,
 ): Promise<void> {
-  // Every open runs this, so the six keys come from one `git config --list` instead of one git process
+  // Every open runs this, so the eight keys come from one `git config --list` instead of one git process
   // per key: each process costs tens of ms on an idle host and hundreds on a loaded one (#12103).
   const local = await readLocalConfig(run)
   const configGet = (key: string): Promise<string | null> =>
@@ -32,11 +33,15 @@ export async function ensureRepoConfigDefaults(
   if (!(await configGet("user.name"))) await port.configSet("user.name", authorName)
   if ((await configGet("commit.gpgsign")) === null) await port.configSet("commit.gpgsign", "false")
   if ((await configGet("gc.auto")) === null) await port.configSet("gc.auto", "0")
+  // Git does not flush new loose objects by default, so a crash can leave a note's objects empty (#17983). Git before
+  // 2.36 ignores the key.
+  if ((await configGet("core.fsync")) === null) await port.configSet("core.fsync", "committed")
   // Forced, not defaulted: a memory repository is machine-owned and must keep note bytes exactly.
   // The repair never fails init(); an incomplete repair leaves the key unset so the next open retries.
   // The single guard for the whole repair: a rejected git call (spawn error, timeout, abort) counts as incomplete.
   if (
     (await configGet("core.autocrlf")) !== "false" &&
+    !publicationPending(port.dir) &&
     (await restoreConvertedCheckouts(port.dir, run).catch(() => false))
   ) {
     await port.configSet("core.autocrlf", "false")

@@ -10,6 +10,7 @@ import {
   renderMemoryFile,
 } from "@oh-my-opencode/memory-core"
 
+import { estimateSystemTokens } from "../commands/tokens"
 import { readReflectionCompletion } from "./completion-records"
 import { finalizeRecordedOutcome } from "./run-finalization"
 import { writeRunJsonAtomic } from "./run-artifacts"
@@ -214,6 +215,61 @@ describe("reflection finalization crash recovery", () => {
     ).toMatchObject({ outcome: "merged" })
   }, 30_000)
 
+  test("#given a pressure dream targeting 240 tokens #when removing only Stop. takes system/ from 241 to 239 #then keep the instruction and report the missed target", async () => {
+    const path = "system/work.md"
+    // Keep the projection just over the target with the final six bytes, just under it without them.
+    const proposed = renderMemoryFile(
+      { description: "Work" },
+      "Review every draft.\n".repeat(35) + "Check the final copy.\n",
+    )
+    const original = proposed + "Stop.\n"
+    const item = await fixture(false, {
+      kind: "reflection",
+      seedFiles: { [path]: original },
+      async commit(dir) {
+        await writeFile(join(dir, path), proposed)
+        const child = new GitMemoryRepo({ dir, agentId: "agent-test" })
+        await child.commitWrite([path], "Bring system memory below 240 tokens", {
+          agentId: "agent-test",
+          authorName: "Dream Agent",
+        })
+      },
+    })
+    const ledger: ReservationRunLedger = {
+      ...item.ledger,
+      kind: "dream",
+      trigger: "dream",
+      origin: "pressure",
+      systemTokenBudget: 300,
+      systemTokenTarget: 240,
+    }
+    await writeRunJsonAtomic(join(item.runDir, "ledger.json"), ledger)
+    expect((await estimateSystemTokens(item.repo.dir)).totalTokens).toBe(241)
+    expect((await estimateSystemTokens(item.worktree.dir)).totalTokens).toBe(239)
+    const result = await finalizeRecordedOutcome(
+      {
+        identity: item.identity,
+        reservation: item.store,
+        now: () => Date.parse("2026-08-11T10:01:00.000Z"),
+        withWriterLock: async (operation) => operation(),
+      },
+      item.runDir,
+      ledger,
+    )
+    expect({
+      outcome: result?.outcome,
+      content: await readFile(join(item.repo.dir, path), "utf8"),
+      tokens: (await estimateSystemTokens(item.repo.dir)).totalTokens,
+    }).toEqual({ outcome: "no_changes", content: original, tokens: 241 })
+    expect(await item.repo.head()).toBe(ledger.baseSha)
+    expect(result?.completion).toMatchObject({
+      outcome: "no_changes",
+      reason: "budget_not_met",
+      droppedCount: 1,
+      droppedPaths: [path],
+    })
+  })
+
   test("#given a pressure dream merges above its token target #when finalization validates committed system memory #then the merge records a budget_not_met warning", async () => {
     const item = await fixture(false)
     await writeFile(
@@ -249,7 +305,7 @@ describe("reflection finalization crash recovery", () => {
     expect(result).toMatchObject({
       outcome: "merged",
       reason: "budget_not_met",
-      detail: "Committed system/ estimate is 116 tokens; pressure dream target is below 80 tokens",
+      detail: "Committed system/ estimate is 162 tokens; pressure dream target is below 80 tokens",
     })
     expect(result?.completion).toMatchObject({ outcome: "merged", reason: "budget_not_met" })
   }, 30_000)
@@ -312,6 +368,45 @@ describe("reflection finalization crash recovery", () => {
   test("#given a reflection that grows system/ past its token target #when finalized #then the merge records budget_not_met (#15054)", async () => {
     expect(await reflectInto("system/learned.md")).toMatchObject({ outcome: "merged", reason: "budget_not_met" })
   })
+
+  for (const [edit, suffix, reason] of [
+    ["description only", "", undefined],
+    ["body growth", "more text", "budget_not_met"],
+  ] as const) {
+    test(`#given a persona edit (${edit}) #when expiry falls between budget reads #then only projected growth warns`, async () => {
+      const path = "system/persona.md"
+      const expires = "2026-08-11T10:02Z"
+      const body = "P".repeat(400)
+      const item = await fixture(false, {
+        kind: "reflection",
+        seedFiles: { [path]: renderMemoryFile({ description: "Before", extra: { expires } }, body) },
+        commit: async (dir) => {
+          await writeFile(
+            join(dir, path),
+            renderMemoryFile({ description: "After", extra: { expires } }, body + suffix),
+          )
+          await new GitMemoryRepo({ dir, agentId: "agent-test" }).commitWrite([path], "edit persona", {
+            agentId: "agent-test",
+            authorName: "Reflection Agent",
+          })
+        },
+      })
+      const ledger: ReservationRunLedger = {
+        ...item.ledger,
+        systemTokenBudget: 100,
+        systemTokenTarget: 80,
+      }
+      await writeRunJsonAtomic(join(item.runDir, "ledger.json"), ledger)
+      let instant = Date.parse(expires) - 1
+      const result = await finalizeRecordedOutcome(
+        { identity: item.identity, reservation: item.store, now: () => instant++ },
+        item.runDir,
+        ledger,
+      )
+      expect(result?.completion?.outcome).toBe("merged")
+      expect(result?.completion?.reason).toBe(reason)
+    })
+  }
 
   test("#given a reflection above target that writes only reference/ #when finalized #then no budget reason is recorded (#15054)", async () => {
     const result = await reflectInto("reference/learned.md")

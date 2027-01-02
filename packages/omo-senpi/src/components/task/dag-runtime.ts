@@ -94,6 +94,7 @@ export interface DagRuntimeDeps {
   readonly coordinator?: IdleInjectionCoordinator
   readonly bridgeTimers?: DagBridgeTimers
   readonly statusUiTimers?: DagStatusUiTimers
+  readonly storeOptions?: { readonly fsync?: boolean }
   /** Liveness probe + timers for the paused-run lease watch; production uses signal-0 and unref'd timers. */
   readonly leaseWatch?: DagLeaseWatchOptions
   /** Scheduler for the retention sweep; production defers it off the session-start path. */
@@ -110,7 +111,10 @@ export function createDagRuntime(deps: DagRuntimeDeps): DagRuntime {
         ...(dagSettings === undefined ? {} : { dag: dagSettings }),
       },
     },
-    { hasLiveChildren: (record) => liveRunChildren(deps.engine.manager, record).length > 0 },
+    {
+      ...deps.storeOptions,
+      hasLiveChildren: (record) => liveRunChildren(deps.engine.manager, record).length > 0,
+    },
   )
   const runListeners = new Map<DagRunId, Set<(event: DagRunEvent) => void>>()
   const deliveredSeq = new Map<DagRunId, number>()
@@ -548,6 +552,7 @@ export function createDagRuntime(deps: DagRuntimeDeps): DagRuntime {
       // consumers (omo-desktop) read a run missing-or-paused as "the dag finished". While recovery
       // runs the bridge is silent, which consumers treat as "no change" - dark beats lying.
       bridge.attach()
+      wakeSource.onAttached()
       syncActivitySubscriptions()
       statusUi.syncNow()
     },

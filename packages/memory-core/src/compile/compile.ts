@@ -1,5 +1,12 @@
-import { AGREEMENTS_PATH } from "../agreements/types"
-import { renderAgreementsSection } from "../agreements/render"
+import { isAgreementLog } from "../memfs/agreement-paths"
+import {
+  AGREEMENT_RULES_VERSION,
+  AGREEMENTS_PATH,
+  AGREEMENTS_LOG_PATH,
+  DEFAULT_AGREEMENTS_POLICY,
+} from "../agreements/types"
+import { calculate } from "../agreements/images"
+import { agreementSection } from "./agreement-section"
 import type { GitMemoryRepo } from "../git"
 import { isMemoryExpired, memoryExpiresAtMs } from "../memfs/expiry"
 import { parseMemoryFile } from "../memfs/frontmatter"
@@ -18,6 +25,7 @@ const REMINDER =
 
 export interface CompileMemoryBlockOptions {
   agentId: string
+  agreementThreshold?: number | undefined
   /** Bounds `<external_projection>`; omitted means `DEFAULT_EXTERNAL_PROJECTION_LIMITS`. */
   projection?: ExternalProjectionLimits
 }
@@ -60,6 +68,7 @@ export async function compileMemoryBlockWithReads(
   options: CompileMemoryBlockOptions,
   asOfMs: number = Date.now(),
   loadRenderer = loadExternalProjectionRenderer,
+  agreementNow = asOfMs,
 ): Promise<{
   readonly block: string
   readonly degraded: readonly string[]
@@ -72,15 +81,35 @@ export async function compileMemoryBlockWithReads(
   const identity =
     revision && paths.includes(IDENTITY_PATH) ? await readSystemFile(repo, revision, IDENTITY_PATH, reads) : undefined
   const agreements =
-    revision && paths.includes(AGREEMENTS_PATH)
-      ? await readSystemFile(repo, revision, AGREEMENTS_PATH, reads)
+    revision && (paths.includes(AGREEMENTS_PATH) || paths.some(isAgreementLog))
+      ? await import("#memory-external-projection")
+          .then(async (runtime) => {
+            const result = await runtime.readAgreementProjection(
+              repo,
+              revision,
+              options.agreementThreshold,
+              agreementNow,
+            )
+            if (result.rulesVersion !== AGREEMENT_RULES_VERSION || !Array.isArray(result.ends))
+              throw new TypeError("Outdated agreement projection")
+            return result
+          })
+          .catch(() => {
+            reads.degraded.push("Agreement projection unavailable")
+            return {
+              relativePath: AGREEMENTS_PATH,
+              description: "",
+              body: "Working agreements could not be read this turn.",
+              ends: [],
+              expiresAtMs: undefined,
+            }
+          })
       : undefined
   const systemFiles = revision ? await readSystemFiles(repo, revision, paths.filter(isOtherSystemMarkdown), reads) : []
   const expiries = [persona, identity, agreements, ...systemFiles].flatMap((file) =>
     file?.expiresAtMs === undefined ? [] : [{ path: file.relativePath, expiresAtMs: file.expiresAtMs }],
   )
-  const live = (file: SystemFileRead | undefined) =>
-    file === undefined || isMemoryExpired(file.expiresAtMs, asOfMs) ? undefined : file
+  if (agreements) expiries.push(...agreements.ends)
   const externalPaths = paths.filter(isExternalPath)
   const external = await projectionInput(repo, revision, externalPaths, options.projection)
   if (external.recencyUnavailable === true)
@@ -90,16 +119,10 @@ export async function compileMemoryBlockWithReads(
   if (loaded && "unavailable" in loaded) reads.degraded.push(loaded.unavailable)
   const listing =
     loaded && "renderer" in loaded ? loaded.renderer.renderExternalProjection(externalPaths, external) : ""
-  const projection = renderProjection(
-    live(persona),
-    live(identity),
-    live(agreements),
-    systemFiles.filter((file) => live(file) !== undefined),
-    listing,
-  )
-  const metadata = renderMetadata(options)
+  const projection = renderProjection([persona, identity, agreements, ...systemFiles], asOfMs, listing)
+  const metadata = renderMetadata(options, revision === null ? undefined : repo.dir)
   return {
-    block: [projection, metadata].filter((part) => part.length > 0).join("\n\n"),
+    block: projection ? [REMINDER, projection, metadata].join("\n\n") : metadata,
     degraded: reads.degraded,
     expiries,
   }
@@ -165,6 +188,10 @@ async function readSystemFile(
     reads.degraded.push(`${relativePath} unread: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
+  return parseSystemFile(relativePath, content)
+}
+
+function parseSystemFile(relativePath: string, content: string): SystemFileRead | undefined {
   try {
     const parsed = parseMemoryFile(content)
     const expiresAtMs = memoryExpiresAtMs(parsed.frontmatter)
@@ -179,18 +206,48 @@ async function readSystemFile(
   }
 }
 
+/** Only the sections contributed by system/, without the shared reminder, external listing or agent metadata. */
+export function measureSystemProjection(
+  sources: readonly { path: string; content: string }[],
+  asOfMs = Date.now(),
+  agreementNow = asOfMs,
+) {
+  const picture = sources.find((file) => file.path === AGREEMENTS_PATH)?.content
+  const log = sources.find((file) => file.path === AGREEMENTS_LOG_PATH)?.content
+  const files = sources
+    .filter(({ path }) => path !== AGREEMENTS_PATH && path !== AGREEMENTS_LOG_PATH)
+    .map(({ path, content }) => ({ path, file: parseSystemFile(path, content) }))
+  if (picture !== undefined || log !== undefined) {
+    const view = calculate({ picture, log }, DEFAULT_AGREEMENTS_POLICY.needsHumanThreshold)
+    const section = agreementSection(view, agreementNow)
+    files.push({ path: AGREEMENTS_PATH, file: { ...section, hasEnd: section.ends.length > 0 } })
+  }
+  const sections = files.map(({ file }) => file)
+  return {
+    totalBytes: Buffer.byteLength(renderProjection(sections, asOfMs, "")),
+    hasExpiry: sections.some((file) => file?.hasEnd || file?.expiresAtMs !== undefined),
+    // Standalone sizes include each file's wrappers. The combined projection shares them.
+    fileSizes: () =>
+      files.map(({ path, file }) => ({ path, bytes: Buffer.byteLength(renderProjection([file], asOfMs, "")) })),
+  }
+}
+
 function renderProjection(
-  persona: CompiledSystemFile | undefined,
-  identity: CompiledSystemFile | undefined,
-  agreements: CompiledSystemFile | undefined,
-  systemFiles: readonly CompiledSystemFile[],
+  files: readonly (SystemFileRead | undefined)[],
+  asOfMs: number,
   externalListing: string,
 ): string {
-  const agreementsSection = agreements === undefined ? "" : renderAgreementsSection(agreements.body)
-  if (!persona && !identity && !agreementsSection && systemFiles.length === 0 && externalListing.length === 0) return ""
-  const lines = [REMINDER]
+  const live = files.filter(
+    (file): file is SystemFileRead => file !== undefined && !isMemoryExpired(file.expiresAtMs, asOfMs),
+  )
+  const persona = live.find((file) => file.relativePath === PERSONA_PATH)
+  const identity = live.find((file) => file.relativePath === IDENTITY_PATH)
+  const agreements = live.find((file) => file.relativePath === AGREEMENTS_PATH)
+  const systemFiles = live.filter((file) => isOtherSystemMarkdown(file.relativePath))
+  const agreementsSection = agreements?.body ?? ""
+  const sections: string[] = []
   if (persona || identity) {
-    lines.push("", "<self>")
+    const lines = ["<self>"]
     if (persona) {
       lines.push("<projection>$MEMORY_DIR/system/persona.md</projection>", persona.body.trimEnd())
     }
@@ -198,18 +255,21 @@ function renderProjection(
       lines.push("<projection>$MEMORY_DIR/system/identity.md</projection>", identity.body.trimEnd())
     }
     lines.push("</self>")
+    sections.push(lines.join("\n"))
   }
-  if (agreementsSection) lines.push("", agreementsSection)
+  if (agreementsSection) sections.push(agreementsSection)
   if (systemFiles.length > 0 || externalListing.length > 0) {
-    lines.push("", "<memory>")
+    const lines = ["<memory>"]
     if (systemFiles.length > 0) lines.push(renderSystemTree(systemFiles))
     if (externalListing.length > 0) lines.push(externalListing)
     lines.push("</memory>")
+    sections.push(lines.join("\n"))
   }
-  return lines.join("\n")
+  return sections.join("\n\n")
 }
 
 interface SystemFileRead extends CompiledSystemFile {
+  readonly hasEnd?: boolean
   readonly expiresAtMs?: number
 }
 
@@ -224,9 +284,15 @@ function isOtherSystemMarkdown(path: string): boolean {
 }
 
 function isExternalPath(path: string): boolean {
-  return !path.startsWith("system/") && !path.startsWith("skills/")
+  return !isAgreementLog(path) && !path.startsWith("system/") && !path.startsWith("skills/")
 }
 
-function renderMetadata(options: CompileMemoryBlockOptions): string {
-  return ["<memory_metadata>", `- AGENT_ID: ${options.agentId}`, "</memory_metadata>"].join("\n")
+/** Without a commit there is no note to open, and a one-shot run's directory is a throwaway: `memoryDir` is absent. */
+function renderMetadata(options: CompileMemoryBlockOptions, memoryDir: string | undefined): string {
+  return [
+    "<memory_metadata>",
+    `- AGENT_ID: ${options.agentId}`,
+    ...(memoryDir === undefined ? [] : [`- MEMORY_DIR: ${memoryDir} (not set in the shell; use this path)`]),
+    "</memory_metadata>",
+  ].join("\n")
 }

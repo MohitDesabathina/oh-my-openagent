@@ -6,7 +6,6 @@
 // memory tools, reflection merges, a person's git commit - reach the engine through a watch on the
 // repository's HEAD reflog.
 
-import { watch } from "@oh-my-opencode/memory-core/fs"
 import { join } from "node:path"
 
 import type { MemoryIdentityPaths } from "@oh-my-opencode/memory-core"
@@ -91,6 +90,8 @@ export interface SyncSpaceInputs {
 }
 
 export interface SyncSessionRequest {
+  readonly waitSignal?: AbortSignal
+  readonly retryGroup?: object
   readonly identity: string
   readonly paths: MemoryIdentityPaths
   readonly space: SyncSpaceInputs
@@ -110,29 +111,9 @@ export const SYNC_IDLE_TURNED_OFF = "sync idle: memory sync is turned off on thi
 /** A resolver for a client with no device sign-in at all. */
 export const noAccountSession: SyncSessionResolver = async () => null
 
+import { watchHeadLog } from "./head-log-watch"
+export { watchHeadLog } from "./head-log-watch"
 type HeadWatch = (gitDir: string, onChange: () => void, warn: (message: string) => void) => () => void
-
-type FSWatcher = ReturnType<typeof watch>
-type WatchFile = (path: string, options: { readonly persistent: boolean }, listener: () => void) => FSWatcher
-
-export function watchHeadLog(
-  gitDir: string,
-  onChange: () => void,
-  warn: (message: string) => void,
-  watchFile: WatchFile = watch,
-): () => void {
-  let watcher: FSWatcher
-  try {
-    watcher = watchFile(join(gitDir, "logs", "HEAD"), { persistent: false }, onChange)
-  } catch (error) {
-    warn(
-      `memory sync: cannot watch ${join(gitDir, "logs", "HEAD")} for local commits (${String(error)}); local edits sync on the next stream event or restart`,
-    )
-    return () => undefined
-  }
-  watcher.on("error", (error) => warn(`memory sync: the HEAD reflog watch stopped (${String(error)})`))
-  return () => watcher.close()
-}
 
 export interface SyncRunnerOptions {
   readonly logger: Pick<ComponentLogger, "info" | "warn" | "error">
@@ -229,6 +210,19 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
   // Starts replaced at their deadline outlive the chain that launched them, so they are counted per repo.
   const abandoned = new Map<string, AbandonedStarts>()
 
+  // Why each held repo runs no engine, as last logged: every bind tries an idle repo again, and only news is a line.
+  const idleSaid = new Map<string, string>()
+  const sayIdle = (
+    repo: string,
+    line: string,
+    fields: { readonly identity: string; readonly reason?: string },
+  ): void => {
+    const said = JSON.stringify([line, fields.reason])
+    if (idleSaid.get(repo) === said) return
+    idleSaid.set(repo, said)
+    logger.info(line, fields)
+  }
+
   // Closes a running engine and keeps its repo held but idle, so the sessions bound to it release normally and
   // the next bind starts fresh.
   const closeIdle = async (repo: string, held: Held, running: Running): Promise<void> => {
@@ -266,7 +260,7 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
     if (running === null || !("device" in running) || repos.get(repo) !== held) return
     nameLookups.delete(identity)
     await closeIdle(repo, held, running)
-    logger.info(SYNC_IDLE_NO_DEVICE_SESSION, { identity })
+    sayIdle(repo, SYNC_IDLE_NO_DEVICE_SESSION, { identity })
   }
 
   // Memory sync was turned off on this device under a running engine (the desktop's Turn off, or `omo sync
@@ -280,7 +274,7 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
       if (running === null || !("device" in running) || running.turnedOff === undefined) return false
       if (!(await running.turnedOff()) || repos.get(repo) !== held) return false
       await closeIdle(repo, held, running)
-      logger.info(SYNC_IDLE_TURNED_OFF, { identity: held.identity })
+      sayIdle(repo, SYNC_IDLE_TURNED_OFF, { identity: held.identity })
       return true
     } catch (error) {
       logger.warn("memory sync: a running engine could not be stopped after sync was turned off on this device", {
@@ -314,11 +308,12 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
     paths: MemoryIdentityPaths,
     space: SyncSpaceInputs,
     hooks: StartPassHooks,
+    retryGroup: object,
   ): Promise<Running | SyncUnavailableStatus | SyncConfigInvalidStatus | null> => {
     let resolved: SyncSessionResolution
     hooks.stage("account read")
     try {
-      resolved = await resolveSession({ identity, paths, space })
+      resolved = await resolveSession({ identity, paths, space, waitSignal: hooks.waitSignal, retryGroup })
     } catch (error) {
       if (isSyncSessionDeferred(error)) {
         hooks.deferred(error.message, error.wake)
@@ -341,12 +336,12 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
       return { kind: SYNC_UNAVAILABLE, reason: error.message }
     }
     if (resolved === null) {
-      logger.info(SYNC_IDLE_NO_DEVICE_SESSION, { identity })
+      sayIdle(paths.repo, SYNC_IDLE_NO_DEVICE_SESSION, { identity })
       return null
     }
     if ("idle" in resolved) {
-      if (resolved.idle === "sync_off") logger.info(SYNC_IDLE_TURNED_OFF, { identity })
-      else logger.info(SYNC_IDLE_NOT_JOINED, { identity, reason: resolved.idle })
+      if (resolved.idle === "sync_off") sayIdle(paths.repo, SYNC_IDLE_TURNED_OFF, { identity })
+      else sayIdle(paths.repo, SYNC_IDLE_NOT_JOINED, { identity, reason: resolved.idle })
       return null
     }
     const session = resolved
@@ -394,7 +389,7 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
         hooks.deferred("an earlier start of this memory's sync is still finishing.")
         return null
       }
-      logger.info("memory sync idle: another OmO process on this device is syncing this memory", { identity })
+      sayIdle(paths.repo, "memory sync idle: another OmO process on this device is syncing this memory", { identity })
       return null
     }
     // A pass replaced at its deadline that opens its engine late never starts it: the fresh pass owns the repo.
@@ -403,6 +398,7 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
       return null
     }
     device.engine.start()
+    idleSaid.delete(paths.repo)
     const stopHead = watchHead(
       join(paths.repo, ".git"),
       () => device.notifyLocalCommit(),
@@ -421,6 +417,7 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
   }
 
   const launch = (identity: string, paths: MemoryIdentityPaths, space: SyncSpaceInputs, users: number): Held => {
+    const retryGroup = {}
     // Every pass launchStart puts in the registry carries its start, so resumeIdle can relaunch it (#14093).
     const withStart = (held: HeldStart<HeldOutcome>): Held => Object.assign(held, { identity, paths, space })
     return withStart(
@@ -428,7 +425,7 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
         {
           logger,
           identity,
-          start: (hooks) => start(identity, paths, space, hooks),
+          start: (hooks) => start(identity, paths, space, hooks, retryGroup),
           running: (outcome) => "device" in outcome,
           discard: async (outcome) => {
             if (!("device" in outcome)) return
@@ -447,6 +444,18 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
     )
   }
 
+  // Starts a held repo again when it runs no engine and has no retry of its own pending: turned off, signed out, or
+  // synced by another OmO process until now. One that still cannot sync stays idle.
+  const resume = async (repo: string, held: Held): Promise<void> => {
+    if ((await held.ready) !== null || held.retryPending() || repos.get(repo) !== held) return
+    const pending = closing.get(repo)
+    if (pending !== undefined) await awaitPreviousClose(pending, held.identity)
+    if (repos.get(repo) !== held) return
+    const resumed = launch(held.identity, held.paths, held.space, held.users)
+    repos.set(repo, resumed)
+    if ((await resumed.ready) !== null) options.onStatusChange?.(repo)
+  }
+
   return {
     async acquire(identity, paths, settings, space) {
       if (!settings.enabled) return
@@ -455,7 +464,8 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
       const held = repos.get(paths.repo)
       if (held !== undefined) {
         held.users += 1
-        return
+        // Another OmO process may have turned sync back on since this repo went idle, and nothing told this one.
+        return resume(paths.repo, held)
       }
       const launched = launch(identity, paths, space ?? { profile: null, projectDir: paths.repo }, 1)
       repos.set(paths.repo, launched)
@@ -467,6 +477,8 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
       held.users -= 1
       if (held.users > 0) return
       repos.delete(repo)
+      held.cancelWait()
+      idleSaid.delete(repo)
       const done = trackClose(
         repo,
         (async () => {
@@ -493,17 +505,7 @@ export function createSyncRunner(options: SyncRunnerOptions): SyncRunner {
       )
     },
     async resumeIdle() {
-      await Promise.all(
-        [...repos.entries()].map(async ([repo, held]) => {
-          if ((await held.ready) !== null || held.retryPending() || repos.get(repo) !== held) return
-          const pending = closing.get(repo)
-          if (pending !== undefined) await awaitPreviousClose(pending, held.identity)
-          if (repos.get(repo) !== held) return
-          const resumed = launch(held.identity, held.paths, held.space, held.users)
-          repos.set(repo, resumed)
-          if ((await resumed.ready) !== null) options.onStatusChange?.(repo)
-        }),
-      )
+      await Promise.all([...repos].map(([repo, held]) => resume(repo, held)))
     },
     deviceName(principal) {
       for (const lookup of nameLookups.values()) {

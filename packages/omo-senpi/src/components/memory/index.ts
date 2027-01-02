@@ -12,7 +12,14 @@ import { primeMemoryPersonaAssets } from "./persona-prime"
 import { shutdownDeadlineAt, type ShutdownReason } from "./shutdown-drain"
 import { resolveMemorySettings } from "./identity-runtime"
 import { registerMemoryReadClassifier } from "./read-classifier-wiring"
-import { createSessionBinder, readSessionSurface, releaseSession, type SessionState } from "./session-binding"
+import {
+  createSessionBinder,
+  followMemorySwitch,
+  markMemoryOff,
+  readSessionSurface,
+  releaseSession,
+  type SessionState,
+} from "./session-binding"
 import { finalizeIdentityRun } from "./transient-identity"
 import type { DeviceAccountSource } from "./device-session/account-source"
 import type { BootstrapTimer } from "./desktop-sync/hostSelection"
@@ -73,7 +80,16 @@ export function createMemoryComponent(options: MemoryComponentOptions = {}): Omo
       const resolveCwd = options.resolveCwd ?? (() => extensionCwd(hostPi))
       const cwd = resolveCwd()
       const bootConfig = resolveMemoryConfig(loadConfig({ cwd }))
-      if (!isEnabled(bootConfig, ctx, env)) return
+      if (isMemoryChildProcess(env) || ctx.config.getFlag(GLOBAL_DISABLED_FLAG) === true) return
+      if (!bootConfig.enabled || ctx.config.getFlag(MEMORY_DISABLED_FLAG) === true) {
+        if (hasMemoryCapabilities(hostPi)) {
+          hostPi.on("session_start", async (_payload, eventCtx) =>
+            markMemoryOff(hostPi, readSessionSurface(eventCtx), now),
+          )
+          followMemorySwitch(hostPi, now, () => ({ enabled: false }))
+        }
+        return
+      }
 
       const missing = missingMemoryCapabilities(hostPi)
       if (missing.length > 0 || !hasMemoryCapabilities(hostPi)) {
@@ -103,6 +119,7 @@ export function createMemoryComponent(options: MemoryComponentOptions = {}): Omo
           onStatusChange: (repo) => syncStatusChanged.current?.(repo),
           resolveSession: createDeviceSessionResolver({
             source: deviceAccount,
+            warn: (message) => ctx.logger.warn(message),
             pinDir,
             loadRuntime: () => import("#omo-memory-sync-runtime"),
             joinedRepo: {
@@ -181,7 +198,7 @@ export function createMemoryComponent(options: MemoryComponentOptions = {}): Omo
         wiring,
         syncRunner,
         work,
-        isEnabled: (config) => isEnabled(config, ctx, env),
+        isEnabled: (config) => config.enabled && memoryAllowed(ctx, env),
         resolveConfig: resolveMemoryConfig,
       })
       syncStatusChanged.current = (repo) => {
@@ -192,6 +209,43 @@ export function createMemoryComponent(options: MemoryComponentOptions = {}): Omo
           })
       }
       wiring.registerStatic(pi, ctx)
+      followMemorySwitch(pi, now, (id) => sessions.get(id))
+      // The read classifier and the config-reload listener belong to this host generation, which
+      // serves every session bound through it. Detach them only when no session remains, and attach
+      // them again when the next session binds.
+      let hostListenersAttached = false
+      let unregisterReadClassifier: (() => void) | undefined
+      let unsubscribeReload: (() => void) | undefined
+      const attachHostListeners = (): void => {
+        if (hostListenersAttached) return
+        hostListenersAttached = true
+        unregisterReadClassifier = registerMemoryReadClassifier(pi, {
+          resolveRepos: function* () {
+            for (const state of sessions.values()) {
+              if (state.context !== undefined) yield state.context.identityPaths.repo
+            }
+          },
+          logger: ctx.logger,
+        })
+        unsubscribeReload = pi.events?.on(CONFIG_WATCH_RELOADED, (payload) => {
+          if (!isOmoConfigReload(payload)) return
+          const enabled = resolveMemoryConfig(loadConfig({ cwd })).enabled && memoryAllowed(ctx, env)
+          for (const state of sessions.values()) {
+            if (state.enabled === enabled || state.restartNotified) continue
+            state.restartNotified = true
+            state.ui?.notify(RESTART_REQUIRED_NOTICE, "warning")
+          }
+        })
+      }
+      const detachHostListeners = (): void => {
+        if (!hostListenersAttached) return
+        hostListenersAttached = false
+        unregisterReadClassifier?.()
+        unregisterReadClassifier = undefined
+        unsubscribeReload?.()
+        unsubscribeReload = undefined
+      }
+      attachHostListeners()
       // A session that reaches a turn without session_start in this runner generation (a host
       // restart or reload that resumed an open conversation) is bound here from its own recorded
       // binding. Registered after the static handlers so their projection-first result order holds:
@@ -206,6 +260,7 @@ export function createMemoryComponent(options: MemoryComponentOptions = {}): Omo
           const state = sessions.get(surface.id)
           if (state?.context !== undefined) return undefined
           if (state !== undefined && !state.enabled) return undefined
+          attachHostListeners()
           syncRpc?.retireBinding()
           syncSessionId = surface.id
           await bindSession(surface, eventCtx, { existing: state, verifyRepository: true })
@@ -213,27 +268,11 @@ export function createMemoryComponent(options: MemoryComponentOptions = {}): Omo
         },
         { previewSafe: true },
       )
-      const unregisterReadClassifier = registerMemoryReadClassifier(pi, {
-        resolveRepos: function* () {
-          for (const state of sessions.values()) {
-            if (state.context !== undefined) yield state.context.identityPaths.repo
-          }
-        },
-        logger: ctx.logger,
-      })
       pi.registerEntryRenderer(MEMORY_BINDING_CUSTOM_TYPE, renderMemoryBindingEntry)
       registerRecallMemoryReporter(pi)
-      const unsubscribeReload = pi.events?.on(CONFIG_WATCH_RELOADED, (payload) => {
-        if (!isOmoConfigReload(payload)) return
-        const enabled = isEnabled(resolveMemoryConfig(loadConfig({ cwd })), ctx, env)
-        for (const state of sessions.values()) {
-          if (state.enabled === enabled || state.restartNotified) continue
-          state.restartNotified = true
-          state.ui?.notify(RESTART_REQUIRED_NOTICE, "warning")
-        }
-      })
 
       pi.on("session_start", async (_payload, eventCtx) => {
+        attachHostListeners()
         const surface = readSessionSurface(eventCtx)
         syncRpc?.retireBinding()
         syncSessionId = surface.id
@@ -271,8 +310,7 @@ export function createMemoryComponent(options: MemoryComponentOptions = {}): Omo
         if (state?.run !== undefined) {
           await finalizeIdentityRun({ run: state.run, warn: (message, fields) => ctx.logger.warn(message, fields) })
         }
-        if (sessions.size === 0) unregisterReadClassifier?.()
-        unsubscribeReload?.()
+        if (sessions.size === 0) detachHostListeners()
       })
     },
   }
@@ -289,13 +327,8 @@ export function isMemoryChildProcess(env: Record<string, string | undefined>): b
   return CHILD_SENTINELS.some((sentinel) => env[sentinel] === "1")
 }
 
-function isEnabled(
-  config: ResolvedMemoryConfig,
-  ctx: ComponentContext,
-  env: Record<string, string | undefined>,
-): boolean {
+function memoryAllowed(ctx: ComponentContext, env: Record<string, string | undefined>): boolean {
   return (
-    config.enabled &&
     !isMemoryChildProcess(env) &&
     ctx.config.getFlag(GLOBAL_DISABLED_FLAG) !== true &&
     ctx.config.getFlag(MEMORY_DISABLED_FLAG) !== true

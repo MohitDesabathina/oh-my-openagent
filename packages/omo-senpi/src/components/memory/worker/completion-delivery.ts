@@ -10,6 +10,7 @@ import {
 } from "./completion-contracts"
 import { readCompletionRecord, writeCompletionRecord } from "./completion-records"
 import { failureFingerprint } from "./failure-detail"
+import { readCachedRecords } from "./health"
 import { readReflectionRecap } from "./reflection-recap"
 
 const DETAILED_DRAIN_LIMIT = 5
@@ -30,20 +31,34 @@ export async function consumePendingReflectionCompletions(
   }
 
   const pending: ReflectionCompletionRecord[] = []
-  for (const name of names) {
+  const scanned = await readCachedRecords(completionsDir, names)
+  for (const [index, name] of names.entries()) {
+    // One the health reader cannot read is still tried here, such as an outcome a newer version wrote.
+    if (scanned[index]?.record?.pending === false) continue
     const record = await readCompletionRecord(join(completionsDir, name))
     if (record?.identity === identity && record.delivery.status === "pending") pending.push(record)
   }
   pending.sort((left, right) => Date.parse(right.finishedAt) - Date.parse(left.finishedAt))
 
   const cutoff = nowMs - COMPLETION_MAX_AGE_MS
-  const fresh = pending.filter((record) => Date.parse(record.finishedAt) >= cutoff)
-  const stale = pending.filter((record) => Date.parse(record.finishedAt) < cutoff)
+  const expired = (record: ReflectionCompletionRecord) =>
+    !record.notifyDirtyParent && Date.parse(record.finishedAt) < cutoff
+  const fresh = pending.filter((record) => !expired(record))
+  const stale = pending.filter(expired)
   const consumed: ReflectionCompletionRecord[] = []
   const collapsed: ReflectionCompletionRecord[] = []
   for (const [index, record] of fresh.entries()) {
-    if (index < DETAILED_DRAIN_LIMIT || (record.droppedCount ?? 0) > 0) {
-      consumed.push(await deliverReflectionCompletion(completionsDir, record, live))
+    if (
+      index < DETAILED_DRAIN_LIMIT ||
+      (record.droppedCount ?? 0) > 0 ||
+      (record.reason === "outdated_dream" && record.staleDreamCount === 3) ||
+      record.notifyDirtyParent
+    ) {
+      try {
+        consumed.push(await deliverReflectionCompletion(completionsDir, record, live))
+      } catch (error) {
+        live.logger?.warn("Could not deliver reflection completion", { runId: record.runId, error: describe(error) })
+      }
     } else {
       collapsed.push(record)
     }
@@ -51,9 +66,14 @@ export async function consumePendingReflectionCompletions(
 
   if (collapsed.length > 0) {
     live.api.appendEntry(REFLECTION_SUMMARY_ENTRY_TYPE, summarize(collapsed))
-    for (const record of collapsed) consumed.push(await markDelivered(completionsDir, record, live.sessionId))
   }
-  for (const record of stale) consumed.push(await markDelivered(completionsDir, record, live.sessionId))
+  for (const record of [...collapsed, ...stale]) {
+    try {
+      consumed.push(await markDelivered(completionsDir, record, live.sessionId))
+    } catch (error) {
+      live.logger?.warn("Could not deliver reflection completion", { runId: record.runId, error: describe(error) })
+    }
+  }
   return consumed
 }
 
@@ -62,11 +82,16 @@ export async function deliverReflectionCompletion(
   record: ReflectionCompletionRecord,
   live: ReflectionLiveSession,
 ): Promise<ReflectionCompletionRecord> {
-  const delivered = await markDelivered(completionsDir, record, live.sessionId)
+  const delivered = { ...record, delivery: deliveryFor(live.sessionId) }
   const recap =
     live.identityContext === undefined ? undefined : await readReflectionRecap(live.identityContext, delivered)
   live.api.appendEntry(REFLECTION_COMPLETION_ENTRY_TYPE, recap === undefined ? delivered : { ...delivered, recap })
+  await writeCompletionRecord(completionsDir, delivered)
   return delivered
+}
+
+function deliveryFor(sessionId: string): ReflectionCompletionRecord["delivery"] {
+  return { status: "consumed", sessionId, consumedAt: new Date().toISOString() }
 }
 
 async function markDelivered(
@@ -74,14 +99,7 @@ async function markDelivered(
   record: ReflectionCompletionRecord,
   sessionId: string,
 ): Promise<ReflectionCompletionRecord> {
-  const delivered: ReflectionCompletionRecord = {
-    ...record,
-    delivery: {
-      status: "consumed",
-      sessionId,
-      consumedAt: new Date().toISOString(),
-    },
-  }
+  const delivered = { ...record, delivery: deliveryFor(sessionId) }
   await writeCompletionRecord(completionsDir, delivered)
   return delivered
 }
